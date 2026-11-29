@@ -148,6 +148,8 @@ static uint8_t  s_resp_full[F2_NFC_RESP_MAX] __attribute__((aligned(4)));
 static uint16_t s_resp_full_len;
 static uint16_t s_resp_sent;                     /* bytes already handed out */
 static bool     s_getresp_pending;
+static bool     s_selected;                      /* explicit FIDO AID SELECT seen */
+static bool     s_extended_resp;                 /* request used extended APDU encoding */
 
 static volatile bool s_apdu_pending;             /* ISR -> tick handoff */
 static volatile bool s_installed;
@@ -163,11 +165,13 @@ typedef struct {
     uint8_t        cla, ins, p1, p2;
     const uint8_t *data;
     uint16_t       len;
+    bool           extended;
 } f2_apdu_t;
 
 static bool parse_apdu(const uint8_t *a, uint16_t n, f2_apdu_t *out) {
     /* Native DESFire probes are 1-byte frames (60 / AF), not ISO7816 APDUs. */
     if (n == 0u) return false;
+    out->extended = false;
     if (n < 4u) {
         out->cla = 0u;
         out->ins = a[0];
@@ -192,6 +196,7 @@ static bool parse_apdu(const uint8_t *a, uint16_t n, f2_apdu_t *out) {
         if (n == 7 && (a[5] != 0 || a[6] != 0)) return true;
         /* Extended Lc: 00 LL LL. Le-only extended APDUs have LL LL = 00 00. */
         if (n < 7) return true;
+        out->extended = true;
         uint16_t ext = ((uint16_t)a[5] << 8) | a[6];
         if ((uint32_t)n < 7u + (uint32_t)ext) return false;
         out->data = &a[7];
@@ -255,6 +260,23 @@ static void stage_chunk(uint16_t off) {
     if (s_resp_full_len == 0 || off >= s_resp_full_len) {
         respond_sw(0x6F, 0x00);
         off = 0;
+    }
+
+    if (s_extended_resp && s_resp_full_len <= (uint16_t)sizeof(s_tcl.m_resp_buf)) {
+        /* Extended-length request: one APDU response carried by T=CL I-block
+         * chaining, with no APDU-level 61XX. s_tcl.m_resp_buf is only 260
+         * bytes; longer responses fall through to the 61XX path below. */
+        memcpy(s_tcl.m_resp_buf, s_resp_full, s_resp_full_len);
+        s_tcl.m_resp_len = s_resp_full_len;
+        s_tcl.m_tx_off      = 0;
+        s_tcl.m_tx_frag     = resp_frag();
+        s_tcl.m_tx_chaining = true;
+        s_tcl.m_response_ready = true;
+        s_getresp_pending = false;
+        s_resp_sent = s_resp_full_len;
+        nfc_tag_14a_set_frame_delay_max(F2_NFC_FDT_MAX);
+        nfc_tag_14a_4_base_respond(&s_tcl);
+        return;
     }
 
     uint16_t frag = resp_frag();
@@ -366,6 +388,7 @@ static void dispatch_core(const uint8_t *req, size_t req_len, bool ctap2) {
 }
 
 static void handle_ctap2(const f2_apdu_t *ap, bool chained) {
+    s_extended_resp = ap->extended;
     f2_nfc_trace("CTAPREQ", ap->data, ap->len < 64u ? (size_t)ap->len : 64u);
     /* P1 bit 7 = "client supports GETRESPONSE"; the other bits are RFU. */
     if ((ap->p1 & 0x7Fu) != 0x00u || ap->p2 != 0x00u) {
@@ -381,7 +404,14 @@ static void handle_ctap2(const f2_apdu_t *ap, bool chained) {
         s_req_chaining = false;
         s_core_pending = false;
         f2_core_cancel_request();
-        respond_sw(0x90, 0x00);
+        /* Reply to the CANCEL APDU with CTAP status 0x2D + SW 9000. A gated
+         * request may have pushed its own 0x2D via the transport; that is the
+         * same status, so drop the duplicate and emit one answer. */
+        s_status_pending = false;
+        s_resp_full[0] = (uint8_t)FIDO2_ST_KEEPALIVE_CANCEL;
+        s_resp_full[1] = 0x90;
+        s_resp_full[2] = 0x00;
+        s_resp_full_len = 3;
         return;
     }
 
@@ -436,11 +466,16 @@ static void f2_nfc_cb_reset(void) {
     s_resp_sent = 0;
     s_apdu_pending = false;
     s_status_pending = false;
+    s_selected = false;
+    s_extended_resp = false;
 }
 
 static void f2_nfc_cb_field(bool present) {
     uint8_t field_byte = present ? 1u : 0u;
     f2_nfc_trace("FIELD", &field_byte, 1u);
+    /* Both field entry and leave start a fresh applet session. */
+    s_selected = false;
+    s_extended_resp = false;
     s_desfire_probe_step = 0u;   /* both entry and leave start a fresh probe */
     if (present) {
         s_field_presence = true;   /* one tap -> one UP grant in poll() */
@@ -564,7 +599,7 @@ void f2_nfc_set_armed(bool armed) {
             /* Same RAM-only treatment for the ATS: an empty ATS makes nfc_14a.c
              * NAK RATS, so iOS stops before any FIDO2 APDU is exchanged. */
             static const uint8_t fido_ats[] = {
-                0x06, 0x70, 0x80, 0x70, 0x02, 0x82
+                0x05, 0x78, 0x91, 0xE8, 0x00
             };
             info->res_coll.ats.length = sizeof(fido_ats);
             memcpy(info->res_coll.ats.data, fido_ats, sizeof(fido_ats));
@@ -702,15 +737,36 @@ void f2_nfc_poll(void) {
             trace_reject(5u, 0x6Au);
             respond_sw(0x6A, 0x82);
         } else {
+            s_selected = true;
+            s_extended_resp = false;
             stage_full(s_version_resp, sizeof(s_version_resp));
         }
+    } else if (a.cla == 0x80 && a.ins == 0x12 && a.p1 == 0x01u && a.p2 == 0x00u) {
+        /* NFCCTAP_CONTROL END_CTAP_MSG: deselect until the next SELECT. */
+        f2_nfc_trace("BRANCH", apdu, 4u);
+        s_selected = false;
+        s_req_len = 0;
+        s_req_chaining = false;
+        s_core_pending = false;
+        s_getresp_pending = false;
+        s_status_pending = false;
+        s_resp_full_len = 0;
+        s_resp_sent = 0;
+        s_extended_resp = false;
+        respond_sw(0x90, 0x00);
+    } else if (!s_selected &&
+               ((a.cla == 0x80 && (a.ins == 0x10 || a.ins == 0x11)) ||
+                (a.cla == 0x00 && (a.ins == 0x01 || a.ins == 0x02 || a.ins == 0x03)))) {
+        /* CTAP/U2F commands require an explicit FIDO applet SELECT. */
+        f2_nfc_trace("BRANCH", apdu, 4u);
+        respond_sw(0x6A, 0x82);
     } else if (a.cla == 0x80 && a.ins == 0x10) {
         f2_nfc_trace("BRANCH", apdu, 4u);
         handle_ctap2(&a, false);
     } else if (a.cla == 0x90 && a.ins == 0x10) {
         f2_nfc_trace("BRANCH", apdu, 4u);
         handle_ctap2(&a, true);   /* CLA chaining bit: collect fragments */
-    } else if ((a.cla == 0x80 || a.cla == 0x00) && a.ins == 0x11) {
+    } else if ((a.cla == 0x80 || a.cla == 0x00) && (a.ins == 0x11 || a.ins == 0xC0)) {
         f2_nfc_trace("BRANCH", apdu, 4u);
         if (a.p1 != 0x00u || a.p2 != 0x00u) {
             trace_reject(6u, 0x6Au);
@@ -723,6 +779,7 @@ void f2_nfc_poll(void) {
         }
     } else if (a.cla == 0x00 && (a.ins == 0x01 || a.ins == 0x02 || a.ins == 0x03)) {
         f2_nfc_trace("BRANCH", apdu, 4u);
+        s_extended_resp = a.extended;
         dispatch_core(apdu, len, false);   /* raw U2F APDU, core appends SW */
     } else {
         f2_nfc_trace("BRANCH", apdu, 4u);
