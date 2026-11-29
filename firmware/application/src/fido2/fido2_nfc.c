@@ -83,9 +83,34 @@ static const uint8_t s_version_resp[] = {
     0x55, 0x32, 0x46, 0x5F, 0x56, 0x32, 0x90, 0x00
 };
 
+/* iOS/WebKit probes DESFire before sending the FIDO SELECT. Native frames
+ * carry their status in byte 0; wrapped frames need a 91xx status word. */
+static const uint8_t s_native_more[] = {
+    0xAF, 0x04, 0x01, 0x01, 0x01, 0x00, 0x18, 0x05
+};
+static const uint8_t s_native_final[] = {
+    0x00, 0x04, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6,
+    0x00, 0x00, 0x00, 0x00, 0x24, 0x04, 0x26
+};
+static const uint8_t s_wrapped_full[] = {
+    0x04, 0x01, 0x01, 0x01, 0x00, 0x18, 0x05,
+    0x04, 0x01, 0x01, 0x01, 0x00, 0x18, 0x05,
+    0x04, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6,
+    0x00, 0x00, 0x00, 0x00, 0x24, 0x04, 0x26
+};
+static const uint8_t s_wrapped_part1[] = {
+    0x04, 0x01, 0x01, 0x01, 0x00, 0x18, 0x05
+};
+static const uint8_t s_wrapped_part3[] = {
+    0x04, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6,
+    0x00, 0x00, 0x00, 0x00, 0x24, 0x04, 0x26
+};
+
 /* Our own T=CL state: nfc_tag_14a_4_* helpers operate on the state pointer we
  * pass them, so this transport does not touch the slot's 14A-4 session. */
 static nfc_tag_14a_4_tcl_state_t s_tcl;
+
+static uint8_t s_desfire_probe_step;   /* native 60/AF and wrapped 90 AF phase */
 
 static uint8_t  s_req[F2_NFC_REQ_MAX];   /* CTAP chaining + core-pending request */
 static size_t   s_req_len;
@@ -141,7 +166,17 @@ typedef struct {
 } f2_apdu_t;
 
 static bool parse_apdu(const uint8_t *a, uint16_t n, f2_apdu_t *out) {
-    if (n < 4) return false;
+    /* Native DESFire probes are 1-byte frames (60 / AF), not ISO7816 APDUs. */
+    if (n == 0u) return false;
+    if (n < 4u) {
+        out->cla = 0u;
+        out->ins = a[0];
+        out->p1  = (n > 1u) ? a[1] : 0u;
+        out->p2  = (n > 2u) ? a[2] : 0u;
+        out->data = NULL;
+        out->len  = 0u;
+        return true;
+    }
     out->cla = a[0];
     out->ins = a[1];
     out->p1  = a[2];
@@ -185,6 +220,16 @@ static void stage_full(const uint8_t *d, uint16_t n) {
         n = sizeof(s_resp_full);
     }
     memcpy(s_resp_full, d, n);
+    s_resp_full_len = n;
+}
+
+/* Wrapped DESFire answers: data bytes followed by the 91xx status word,
+ * appended inside s_resp_full the same way CTAP2 appends its 9000. */
+static void stage_wrapped(const uint8_t *d, uint16_t n, uint8_t sw1, uint8_t sw2) {
+    if ((uint32_t)n + 2u > sizeof(s_resp_full)) return;
+    stage_full(d, n);
+    s_resp_full[n++] = sw1;
+    s_resp_full[n++] = sw2;
     s_resp_full_len = n;
 }
 
@@ -381,6 +426,7 @@ static void handle_ctap2(const f2_apdu_t *ap, bool chained) {
 
 static void f2_nfc_cb_reset(void) {
     nfc_tag_14a_4_reset_state(&s_tcl);
+    s_desfire_probe_step = 0u;
     s_tcl.m_resp_len = 0;
     s_req_len = 0;
     s_req_chaining = false;
@@ -395,6 +441,7 @@ static void f2_nfc_cb_reset(void) {
 static void f2_nfc_cb_field(bool present) {
     uint8_t field_byte = present ? 1u : 0u;
     f2_nfc_trace("FIELD", &field_byte, 1u);
+    s_desfire_probe_step = 0u;   /* both entry and leave start a fresh probe */
     if (present) {
         s_field_presence = true;   /* one tap -> one UP grant in poll() */
     } else {
@@ -617,13 +664,43 @@ void f2_nfc_poll(void) {
     if (len == 0 || !parse_apdu(apdu, len, &a)) {
         trace_reject(4u, 0x6Au);
         respond_sw(0x6A, 0x80);
+    } else if (a.cla == 0x00 && a.ins == 0x60 && a.len == 0) {
+        /* Native GET_VERSION: one-byte APDU, iOS sends this before FIDO SELECT. */
+        f2_nfc_trace("PROBE", &a.ins, 1u);
+        s_desfire_probe_step = 1u;
+        stage_full(s_native_more, sizeof(s_native_more));
+    } else if (a.cla == 0x00 && a.ins == 0xAF && a.len == 0) {
+        /* Native ADDITIONAL_FRAME: second frame carries the UID. */
+        f2_nfc_trace("PROBE", &a.ins, 1u);
+        if (s_desfire_probe_step >= 2u) {
+            s_desfire_probe_step = 0u;
+            stage_full(s_native_final, sizeof(s_native_final));
+        } else {
+            s_desfire_probe_step++;
+            stage_full(s_native_more, sizeof(s_native_more));
+        }
+    } else if (a.cla == 0x90 && a.ins == 0x60) {
+        /* Wrapped GET_VERSION: full version + UID in one answer. */
+        f2_nfc_trace("PROBE", &a.ins, 1u);
+        s_desfire_probe_step = 0u;
+        stage_wrapped(s_wrapped_full, sizeof(s_wrapped_full), 0x91u, 0x00u);
+    } else if (a.cla == 0x90 && a.ins == 0xAF) {
+        /* Wrapped ADDITIONAL_FRAME: version first, then the UID. */
+        f2_nfc_trace("PROBE", &a.ins, 1u);
+        if (s_desfire_probe_step != 0u) {
+            s_desfire_probe_step = 0u;
+            stage_wrapped(s_wrapped_part3, sizeof(s_wrapped_part3), 0x91u, 0x00u);
+        } else {
+            s_desfire_probe_step = 1u;
+            stage_wrapped(s_wrapped_part1, sizeof(s_wrapped_part1), 0x91u, 0xAFu);
+        }
     } else if (a.cla == 0x00 && a.ins == 0xA4) {
         f2_nfc_trace("BRANCH", apdu, 4u);
-        /* SELECT by AID (P1=04) */
+        /* SELECT by AID (P1=04). Non-FIDO AIDs (e.g. Type 4 NDEF) get 6A82. */
         if (a.p1 != 0x04 || a.data == NULL ||
                 a.len != sizeof(s_aid) || memcmp(a.data, s_aid, sizeof(s_aid)) != 0) {
             trace_reject(5u, 0x6Au);
-            respond_sw(0x6A, 0x80);
+            respond_sw(0x6A, 0x82);
         } else {
             stage_full(s_version_resp, sizeof(s_version_resp));
         }
