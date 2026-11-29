@@ -517,8 +517,7 @@ void f2_nfc_set_armed(bool armed) {
             /* Same RAM-only treatment for the ATS: an empty ATS makes nfc_14a.c
              * NAK RATS, so iOS stops before any FIDO2 APDU is exchanged. */
             static const uint8_t fido_ats[] = {
-                0x10, 0x78, 0x80, 0x70, 0x02, 0x00, 0x31, 0xC1,
-                0x64, 0x09, 0x97, 0x61, 0x26, 0x00, 0x90, 0x00
+                0x06, 0x70, 0x80, 0x70, 0x02, 0x82
             };
             info->res_coll.ats.length = sizeof(fido_ats);
             memcpy(info->res_coll.ats.data, fido_ats, sizeof(fido_ats));
