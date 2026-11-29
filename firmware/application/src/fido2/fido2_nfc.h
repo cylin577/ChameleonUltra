@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 /* Dedicated ISR-safe trace buffer, independent of the Nordic log pool. */
-#define F2_NFC_TRACE_CAP 1024u
+#define F2_NFC_TRACE_CAP 512u
 
 /* Append one record: [u32 timestamp_ms LE][u8 taglen][tag][u16 datalen LE][data].
    Safe from ISR and main context; drops the record if it does not fit. */

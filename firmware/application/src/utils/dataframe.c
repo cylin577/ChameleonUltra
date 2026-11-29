@@ -53,7 +53,7 @@ data_frame_tx_t *data_frame_make(uint16_t cmd, uint16_t status, uint16_t data_le
     NRF_LOG_DEBUG("TX Data frame: cmd = 0x%04x (%i), status = 0x%04x, length = %d",
                   cmd, cmd, status, data_length);
     if (data_length > 0) {
-        NRF_LOG_HEXDUMP_DEBUG(data, data_length);
+        NRF_LOG_HEXDUMP_DEBUG(data, (data_length > 64u) ? 64u : data_length);
     }
 
     netdata_frame_postamble_t *tx_post = (netdata_frame_postamble_t *)((uint8_t *)&m_netdata_frame_tx_buf + sizeof(netdata_frame_preamble_t) + data_length);
