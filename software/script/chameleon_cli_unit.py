@@ -2897,6 +2897,45 @@ class HWFido2U2F(Fido2DbgUnit):
             print(f" - data (HEX): {data.hex()}")
 
 
+@hw_fido2.command("trace")
+class HWFido2Trace(Fido2DbgUnit):
+    """Dump the raw FIDO2 NFC trace buffer as HEX."""
+
+    def args_parser(self) -> ArgumentParserNoExit:
+        parser = ArgumentParserNoExit()
+        parser.description = 'Dump the FIDO2 NFC trace buffer'
+        parser.add_argument('-t', '--timeout', type=int, default=10,
+                            help='timeout in seconds (default: 10)')
+        return parser
+
+    def on_exec(self, args):
+        data = self._send(Command.FIDO2_NFC_TRACE, timeout=args.timeout)
+        if data is None:
+            return
+        print(f" - trace (HEX): {data.hex()}")
+        # Record: u32 timestamp_ms | u8 taglen | tag | u16 datalen | data
+        rows = []
+        i = 0
+        while i + 5 <= len(data):
+            ts = struct.unpack_from('<I', data, i)[0]
+            taglen = data[i + 4]
+            i += 5
+            if i + taglen + 2 > len(data):
+                break
+            tag = data[i:i + taglen].decode('ascii', errors='replace')
+            i += taglen
+            dlen = struct.unpack_from('<H', data, i)[0]
+            i += 2
+            if i + dlen > len(data):
+                break
+            rows.append((ts, tag, data[i:i + dlen].hex()))
+            i += dlen
+        if rows:
+            print(f" - {'timestamp_ms':>13}  {'tag':<12}  data (HEX)")
+            for ts, tag, payload in rows:
+                print(f" - {ts:>13}  {tag:<12}  {payload}")
+
+
 @hw.command("raw")
 class HWRaw(DeviceRequiredUnit):
 

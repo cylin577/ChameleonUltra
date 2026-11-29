@@ -17,6 +17,9 @@
 #include "tag_persistence.h"
 #include "fds_util.h"
 #include "nrf_log.h"
+#if CONFIG_STANDALONE_FIDO2
+#include "fido2/fido2_nfc.h"
+#endif
 
 /* ------------------------------------------------------------------ */
 /*  PCB byte constants (ISO14443-4 §7)                                 */
@@ -532,6 +535,47 @@ int nfc_tag_14a_4_data_loadcb(tag_specific_type_t type, tag_data_buffer_t *buffe
                  m_tag_information->res_coll.sak[0],
                  m_tag_information->res_coll.size,
                  m_static_resp_count);
+#if CONFIG_STANDALONE_FIDO2
+    /* FIDO2-only collision-res diagnostics: show the bytes iOS actually sees. */
+    {
+        const uint8_t *sak = m_tag_information->res_coll.sak;
+        const uint8_t *atqa = m_tag_information->res_coll.atqa;
+        size_t sak_len = sizeof(m_tag_information->res_coll.sak);
+        size_t atqa_len = sizeof(m_tag_information->res_coll.atqa);
+        uint8_t uidsz = (uint8_t)m_tag_information->res_coll.size;
+        if (sak_len > 8u) sak_len = 8u;
+        if (atqa_len > 8u) atqa_len = 8u;
+        f2_nfc_trace("SAK", sak, sak_len);
+        f2_nfc_trace("ATQA", atqa, atqa_len);
+        f2_nfc_trace("UIDSZ", &uidsz, 1u);
+    }
+    {
+        nfc_tag_14a_coll_res_reference_t *cr = nfc_tag_14a_4_get_coll_res();
+        if (cr != NULL) {
+            uint8_t collres[16] = {0};
+            size_t n = 0;
+            if (cr->size != NULL) {
+                collres[n++] = (uint8_t)*cr->size;
+            }
+            if (cr->atqa != NULL) {
+                size_t k = 2u;
+                if (k > sizeof(collres) - n) k = sizeof(collres) - n;
+                memcpy(&collres[n], cr->atqa, k);
+                n += k;
+            }
+            if (cr->sak != NULL && n < sizeof(collres)) {
+                collres[n++] = cr->sak[0];
+            }
+            if (cr->uid != NULL) {
+                size_t k = 10u;
+                if (k > sizeof(collres) - n) k = sizeof(collres) - n;
+                memcpy(&collres[n], cr->uid, k);
+                n += k;
+            }
+            f2_nfc_trace("COLLRES", collres, n);
+        }
+    }
+#endif
     return info_size;
 }
 

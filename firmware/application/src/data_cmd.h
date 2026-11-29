@@ -296,6 +296,7 @@
 #define DATA_CMD_FIDO2_CREDS_RESET              (7023)  /* allowed while DISARMED */
 #define DATA_CMD_FIDO2_STATUS                   (7024)  /* -> text status */
 #define DATA_CMD_FIDO2_U2F_APDU                 (7025)  /* raw APDU -> raw response incl. SW */
+#define DATA_CMD_FIDO2_NFC_TRACE                (7026)  /* -> raw NFC trace buffer bytes */
 
 #define DATA_CMD_EM410X_SET_EMU_ID              (5000)
 #define DATA_CMD_EM410X_GET_EMU_ID              (5001)

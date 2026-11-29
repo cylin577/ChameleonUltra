@@ -18,6 +18,10 @@ NRF_LOG_MODULE_REGISTER();
 #include "tag_emulation.h"
 #include "standalone_led.h"
 
+#if CONFIG_STANDALONE_FIDO2
+#include "fido2/fido2_nfc.h"
+#endif
+
 
 #if NFC_TAG_14A_RX_PARITY_AUTO_DEL_ENABLE
 #define NRF_NFCT_PARITY_FRAMECONFIG 0x05;
@@ -488,6 +492,12 @@ void nfc_tag_14a_data_process(uint8_t *p_data) {
         // The trigger conditions are: REQA response in non -Halt mode
         // Temporary through: Wupa response in non -choice state, no matter what state is in the state, you can use the Wupa instruction to wake up
         if ((szDataBits == 7) && ((isREQA && m_tag_state_14a != NFC_TAG_STATE_14A_HALTED) || isWUPA)) {
+#if CONFIG_STANDALONE_FIDO2
+            {
+                uint8_t reqa_kind = isREQA ? 1 : (isWUPA ? 2 : 0);
+                f2_nfc_trace("REQA", &reqa_kind, 1);
+            }
+#endif
             if (m_activation_requests != UINT16_MAX) m_activation_requests++;
             // Received 7-bit command (REQA or WUPA) while the tag is active — reset state machine
             if (m_tag_state_14a != NFC_TAG_STATE_14A_IDLE && m_tag_state_14a != NFC_TAG_STATE_14A_HALTED) {
@@ -516,6 +526,16 @@ void nfc_tag_14a_data_process(uint8_t *p_data) {
             // Note that if we find REQA or WUPA, we will not repeat the processing (only the special ratio special frame)
             if ((!isREQA && !isWUPA) && m_tag_handler.cb_state != NULL) {
                 // If the 7bit processor is registered and successfully processed this command, the state machine update is completed
+#if CONFIG_STANDALONE_FIDO2
+                {
+                    uint8_t dbg[16] = { 0 };
+                    size_t dblen = (size_t)(szDataBits / 8);
+                    if (dblen > sizeof(dbg)) dblen = sizeof(dbg);
+                    if (dblen > 0) memcpy(dbg, p_data, dblen);
+                    f2_nfc_trace("ST01", NULL, 0);
+                    f2_nfc_trace("CBST", dbg, dblen);
+                }
+#endif
                 m_tag_handler.cb_state(p_data, szDataBits);
                 return;
             }
@@ -689,11 +709,18 @@ void nfc_tag_14a_data_process(uint8_t *p_data) {
                         // If the FSD is larger than the set of ATS, then returns normal ATS data, otherwise the data of the FSD limited length will be returned
                         uint8_t len = fsd >= auto_coll_res->ats->length ? auto_coll_res->ats->length : fsd;
                         // Back to ATS data according to FSD, FSD is the largest frame size supported by PCD. After removing CRC, it is the actual data frame size support
+#if CONFIG_STANDALONE_FIDO2
+                        f2_nfc_trace("ATS", auto_coll_res->ats->data, len);
+                        f2_nfc_trace("RATS", p_data, 2);
+#endif
                         nfc_tag_14a_tx_bytes(auto_coll_res->ats->data, len, true);
                     } else {
                         nfc_tag_14a_tx_nbit(NAK_INVALID_OPERATION_TBIV, 4);
                     }
                     if (m_tag_handler.cb_reset != NULL) m_tag_handler.cb_reset();
+#if CONFIG_STANDALONE_FIDO2
+                    f2_nfc_trace("ACT", NULL, 0);
+#endif
                     // After handling the explicitly sending RATS instructions outside the outside, wait directly for the next round of communication
                     return;
                 }
@@ -733,12 +760,32 @@ void nfc_tag_14a_data_process(uint8_t *p_data) {
             }
             // No processing is successful, it may be some other data. You need to re-post processing
             if (m_tag_handler.cb_state != NULL) {    //Activation status, transfer the message to other registered processor processing
+#if CONFIG_STANDALONE_FIDO2
+                {
+                    uint8_t dbg[16] = { 0 };
+                    size_t dblen = (size_t)(szDataBits / 8);
+                    if (dblen > sizeof(dbg)) dblen = sizeof(dbg);
+                    if (dblen > 0) memcpy(dbg, p_data, dblen);
+                    f2_nfc_trace("ST02", NULL, 0);
+                    f2_nfc_trace("CBST", dbg, dblen);
+                }
+#endif
                 m_tag_handler.cb_state(p_data, szDataBits);
             }
             break;
         }
         case NFC_TAG_STATE_14A_PROPRIETARY: {
             if (m_tag_handler.cb_state != NULL) {
+#if CONFIG_STANDALONE_FIDO2
+                {
+                    uint8_t dbg[16] = { 0 };
+                    size_t dblen = (size_t)(szDataBits / 8);
+                    if (dblen > sizeof(dbg)) dblen = sizeof(dbg);
+                    if (dblen > 0) memcpy(dbg, p_data, dblen);
+                    f2_nfc_trace("ST03", NULL, 0);
+                    f2_nfc_trace("CBST", dbg, dblen);
+                }
+#endif
                 m_tag_handler.cb_state(p_data, szDataBits);
             } else {
                 m_tag_state_14a = NFC_TAG_STATE_14A_IDLE;
@@ -825,6 +872,16 @@ void nfc_tag_14a_event_callback(nrfx_nfct_evt_t const *p_event) {
             NRF_LOG_INFO("HF FIELD DETECTED");
 
             if (m_field_sniff_cb != NULL) m_field_sniff_cb(true);
+
+#if CONFIG_STANDALONE_FIDO2
+            uint8_t one = 1;
+            f2_nfc_trace("NFCFLD", &one, 1);
+            if (m_tag_handler.cb_field == NULL) f2_nfc_trace("NOCB", NULL, 0);
+#endif
+
+#if CONFIG_STANDALONE_FIDO2
+            f2_nfc_reinstall_handler();
+#endif
 
             if (m_tag_handler.cb_field != NULL) m_tag_handler.cb_field(true);
 
@@ -1009,6 +1066,10 @@ void nfc_tag_14a_set_state(nfc_tag_14a_state_t state) {
  * @param handler Processor handle
  */
 void nfc_tag_14a_set_handler(nfc_tag_14a_handler_t *handler) {
+#if CONFIG_STANDALONE_FIDO2
+    uint8_t one = 1;
+    f2_nfc_trace("SETH", &one, 1);
+#endif
     if (handler != NULL) {
         // Take it directly to the implementation of the introduction to our global object
         m_tag_handler.cb_reset = handler->cb_reset;

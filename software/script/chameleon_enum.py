@@ -246,6 +246,7 @@ class Command(enum.IntEnum):
     FIDO2_CREDS_RESET           = 7023   # allowed while DISARMED
     FIDO2_STATUS                = 7024   # -> text status
     FIDO2_U2F_APDU              = 7025   # raw APDU -> raw response incl. SW
+    FIDO2_NFC_TRACE             = 7026   # -> raw NFC trace buffer bytes
 
     EM410X_SET_EMU_ID = 5000
     EM410X_GET_EMU_ID = 5001

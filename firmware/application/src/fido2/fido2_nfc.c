@@ -15,11 +15,60 @@
 #include "nfc_14a_4.h"
 #include "tag_emulation.h"
 
+#include "bsp/bsp_time.h"
+
 #include "nrf.h"   /* __DMB */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#if CONFIG_STANDALONE_FIDO2
+/* Dedicated trace ring-free buffer: the Nordic log pool is flooded by data_frame
+ * debug logs, so these records survive until a host dump command reads them. */
+static uint8_t s_trace[F2_NFC_TRACE_CAP];
+static size_t  s_trace_len;
+
+void f2_nfc_trace(const char *tag, const uint8_t *data, size_t len) {
+    size_t taglen = (tag != NULL) ? strlen(tag) : 0u;
+    if (taglen > 31u) taglen = 31u;
+    if (data == NULL) len = 0u;
+    if (len > 255u) len = 255u;
+
+    size_t rec = 4u + 1u + taglen + 2u + len;
+    if (rec > sizeof(s_trace) - s_trace_len) return;   /* drop, never wrap mid-record */
+
+    uint8_t *p = &s_trace[s_trace_len];
+    uint32_t ms = bsp_timer_now_ms();
+    p[0] = (uint8_t)(ms & 0xFFu);
+    p[1] = (uint8_t)((ms >> 8) & 0xFFu);
+    p[2] = (uint8_t)((ms >> 16) & 0xFFu);
+    p[3] = (uint8_t)((ms >> 24) & 0xFFu);
+    p[4] = (uint8_t)taglen;
+    if (taglen != 0u) memcpy(&p[5], tag, taglen);
+    p += 5u + taglen;
+    p[0] = (uint8_t)(len & 0xFFu);
+    p[1] = (uint8_t)((len >> 8) & 0xFFu);
+    p += 2u;
+    if (len != 0u) memcpy(p, data, len);
+    s_trace_len += rec;
+}
+
+size_t f2_nfc_trace_dump(uint8_t *out, size_t cap) {
+    size_t n = (s_trace_len < cap) ? s_trace_len : cap;
+    if (out != NULL && n != 0u) memcpy(out, s_trace, n);
+    s_trace_len = 0u;
+    return n;
+}
+
+/* REJECT reason codes: 1 CTAP2 P1/P2, 2 chain overflow, 3 bad total,
+ * 4 malformed APDU, 5 SELECT AID, 6 GETRESPONSE P1/P2, 7 GETRESPONSE no
+ * pending, 8 unknown INS. Second byte is SW1. */
+static void trace_reject(uint8_t reason, uint8_t sw1) {
+    uint8_t d[2] = { reason, sw1 };
+    f2_nfc_trace("REJECT", d, sizeof(d));
+}
+#endif /* CONFIG_STANDALONE_FIDO2 */
 
 #define F2_NFC_REQ_MAX  1024u
 #define F2_NFC_RESP_MAX 768u    /* full CTAP/U2F response, incl. 554-byte DER cert */
@@ -132,7 +181,9 @@ static void respond_sw(uint8_t sw1, uint8_t sw2) {
 }
 
 static void stage_full(const uint8_t *d, uint16_t n) {
-    if (n > sizeof(s_resp_full)) n = sizeof(s_resp_full);
+    if (n > sizeof(s_resp_full)) {
+        n = sizeof(s_resp_full);
+    }
     memcpy(s_resp_full, d, n);
     s_resp_full_len = n;
 }
@@ -191,6 +242,17 @@ static void stage_chunk(uint16_t off) {
     s_resp_sent       = (uint16_t)(off + (more ? n - 2u : n));
     s_getresp_pending = more;
 
+
+    /* [FSD][frag][off LE][n][more][SW1][SW2] */
+    uint8_t chunk[8] = {
+        (uint8_t)nfc_tag_14a_get_reader_fsd(), (uint8_t)frag,
+        (uint8_t)(off & 0xFFu), (uint8_t)(off >> 8),
+        (uint8_t)n, more ? 1u : 0u,
+        (n >= 2u) ? s_tcl.m_resp_buf[n - 2u] : 0u,
+        (n >= 2u) ? s_tcl.m_resp_buf[n - 1u] : 0u
+    };
+    f2_nfc_trace("CHUNK", chunk, sizeof(chunk));
+
     nfc_tag_14a_set_frame_delay_max(F2_NFC_FDT_MAX);
     nfc_tag_14a_4_base_respond(&s_tcl);
 }
@@ -221,7 +283,11 @@ static void dispatch_core(const uint8_t *req, size_t req_len, bool ctap2) {
                                   ctap2 ? sizeof(s_resp_full) - 3 : sizeof(s_resp_full),
                                   &out_len);
 
+    uint8_t st_byte = (uint8_t)st;
+    f2_nfc_trace("CTAPST", &st_byte, 1u);
+
     if (st == F2_CORE_PENDING) {
+        f2_nfc_trace("PENDING", NULL, 0u);
         s_core_pending = true;
         s_core_pending_ctap2 = ctap2;
         return;   /* s_req/s_req_len stay intact for the retry */
@@ -229,12 +295,15 @@ static void dispatch_core(const uint8_t *req, size_t req_len, bool ctap2) {
     s_core_pending = false;
 
     if (ctap2) {
-        if (out_len > sizeof(s_resp_full) - 3) out_len = sizeof(s_resp_full) - 3;
+        if (out_len > sizeof(s_resp_full) - 3) {
+            out_len = sizeof(s_resp_full) - 3;
+        }
         s_resp_full[0] = st;                 /* CTAP status byte */
         uint16_t n = (uint16_t)out_len + 1;
         s_resp_full[n++] = 0x90;
         s_resp_full[n++] = 0x00;
         s_resp_full_len = n;
+        f2_nfc_trace("CTAPRESP", s_resp_full, n < 64u ? n : 64u);
         return;
     }
 
@@ -248,11 +317,14 @@ static void dispatch_core(const uint8_t *req, size_t req_len, bool ctap2) {
         return;
     }
     s_resp_full_len = (uint16_t)out_len;
+    f2_nfc_trace("CTAPRESP", s_resp_full, out_len < 64u ? out_len : 64u);
 }
 
 static void handle_ctap2(const f2_apdu_t *ap, bool chained) {
+    f2_nfc_trace("CTAPREQ", ap->data, ap->len < 64u ? (size_t)ap->len : 64u);
     /* P1 bit 7 = "client supports GETRESPONSE"; the other bits are RFU. */
     if ((ap->p1 & 0x7Fu) != 0x00u || ap->p2 != 0x00u) {
+        trace_reject(1u, 0x6Au);
         s_req_len = 0;
         s_req_chaining = false;
         respond_sw(0x6A, 0x80);
@@ -270,6 +342,7 @@ static void handle_ctap2(const f2_apdu_t *ap, bool chained) {
 
     if (chained) {
         if ((size_t)ap->len > F2_NFC_REQ_MAX - s_req_len) {
+            trace_reject(2u, 0x6Au);
             s_req_len = 0;
             s_req_chaining = false;
             respond_sw(0x6A, 0x80);
@@ -284,6 +357,7 @@ static void handle_ctap2(const f2_apdu_t *ap, bool chained) {
 
     size_t total = s_req_len + (size_t)ap->len;
     if (total == 0 || total > F2_NFC_REQ_MAX) {
+        trace_reject(3u, 0x6Au);
         s_req_len = 0;
         s_req_chaining = false;
         respond_sw(0x6A, 0x80);
@@ -319,6 +393,8 @@ static void f2_nfc_cb_reset(void) {
 }
 
 static void f2_nfc_cb_field(bool present) {
+    uint8_t field_byte = present ? 1u : 0u;
+    f2_nfc_trace("FIELD", &field_byte, 1u);
     if (present) {
         s_field_presence = true;   /* one tap -> one UP grant in poll() */
     } else {
@@ -333,11 +409,25 @@ static void f2_nfc_cb_field(bool present) {
 }
 
 static void f2_nfc_cb_state(uint8_t *data, uint16_t szBits) {
+    /* Diagnostic: log before any filter so we can tell whether the handler
+     * is invoked at all. Up to 8 raw bytes plus szBits (low byte). */
+    uint8_t cb_state[9];
+    size_t cb_state_len = 0u;
+    if (data != NULL) {
+        size_t n = ((szBits / 8u) < 8u) ? (size_t)(szBits / 8u) : 8u;
+        memcpy(cb_state, data, n);
+        cb_state_len = n;
+    }
+    cb_state[cb_state_len++] = (uint8_t)szBits;
+    f2_nfc_trace("CBSTATE", cb_state, cb_state_len);
+
     if (!s_installed) return;
     if ((szBits & 7u) != 0u || szBits < 24u) return;
 
     /* cb_state receives BITS; the 14A-4 engine works in BYTES. */
     uint16_t szBytes = szBits / 8u;
+
+    f2_nfc_trace("FRAME", data, szBytes < 32u ? szBytes : 32u);
 
     /* DESELECT ends the T=CL session. Let base_handler echo it (and reset its
      * own state), then reset ours too. */
@@ -347,7 +437,9 @@ static void f2_nfc_cb_state(uint8_t *data, uint16_t szBits) {
         return;
     }
 
-    if (!nfc_tag_14a_4_base_handler(&s_tcl, data, szBytes)) return;
+    if (!nfc_tag_14a_4_base_handler(&s_tcl, data, szBytes)) {
+        return;
+    }
 
     /* base_handler leaves the trailing 2 CRC bytes in m_apdu_len. */
     if (s_tcl.m_apdu_len >= 2) {
@@ -388,9 +480,20 @@ void f2_nfc_init(void) {
     s_handler.cb_field    = f2_nfc_cb_field;
     s_handler.cb_state    = f2_nfc_cb_state;
     s_handler.get_coll_res = nfc_tag_14a_4_get_coll_res;
+
+    f2_nfc_trace("INIT", NULL, 0u);
+}
+
+void f2_nfc_reinstall_handler(void) {
+    if (s_installed) {
+        nfc_tag_14a_set_handler(&s_handler);
+    }
 }
 
 void f2_nfc_set_armed(bool armed) {
+    uint8_t arm_byte = armed ? 1u : 0u;
+    f2_nfc_trace("ARM", &arm_byte, 1u);
+
     if (armed) {
         s_req_len = 0;
         s_req_chaining = false;
@@ -401,10 +504,34 @@ void f2_nfc_set_armed(bool armed) {
         s_apdu_pending = false;
         s_status_pending = false;
         nfc_tag_14a_4_reset_state(&s_tcl);
+
+        /* Force ISO14443-4 SAK bit 6 (0x20) in the active slot's RAM buffer so
+         * readers send RATS/SELECT instead of stopping after REQA. RAM only. */
+        tag_data_buffer_t *buf = get_buffer_by_tag_type(TAG_TYPE_HF14A_4);
+        if (buf != NULL && buf->length >= sizeof(nfc_tag_14a_4_information_t)) {
+            nfc_tag_14a_4_information_t *info = (nfc_tag_14a_4_information_t *)buf->buffer;
+            uint8_t sak = 0x20u;
+            info->res_coll.sak[0] = sak;
+            f2_nfc_trace("SAKSET", &sak, 1u);
+
+            /* Same RAM-only treatment for the ATS: an empty ATS makes nfc_14a.c
+             * NAK RATS, so iOS stops before any FIDO2 APDU is exchanged. */
+            static const uint8_t fido_ats[] = {
+                0x10, 0x78, 0x80, 0x70, 0x02, 0x00, 0x31, 0xC1,
+                0x64, 0x09, 0x97, 0x61, 0x26, 0x00, 0x90, 0x00
+            };
+            info->res_coll.ats.length = sizeof(fido_ats);
+            memcpy(info->res_coll.ats.data, fido_ats, sizeof(fido_ats));
+            f2_nfc_trace("ATSSET", fido_ats, (uint8_t)sizeof(fido_ats));
+        } else {
+            f2_nfc_trace("SAKFAIL", NULL, 0u);
+        }
+
         __DMB();
         s_installed = true;
         __DMB();
         nfc_tag_14a_set_handler(&s_handler);
+        f2_nfc_trace("HANDLER", NULL, 0u);
     } else {
         __DMB();
         s_installed = false;
@@ -419,6 +546,7 @@ void f2_nfc_set_armed(bool armed) {
         /* Hand the field back to the slot's normal 14A-4 handler. No FDS
          * writes: data_loadcb only rebinds to the existing slot buffer. */
         nfc_tag_14a_4_reset_handler();
+        f2_nfc_trace("UNARM", NULL, 0u);
         tag_data_buffer_t *buf = get_buffer_by_tag_type(TAG_TYPE_HF14A_4);
         if (buf != NULL) {
             nfc_tag_14a_4_data_loadcb(TAG_TYPE_HF14A_4, buf);
@@ -431,6 +559,12 @@ bool f2_nfc_available(void) {
 }
 
 void f2_nfc_poll(void) {
+    static bool s_last_installed = false;
+    if (s_installed != s_last_installed) {
+        s_last_installed = s_installed;
+        uint8_t poll_byte = s_installed ? 1u : 0u;
+        f2_nfc_trace("POLL", &poll_byte, 1u);
+    }
     if (!s_installed) return;
 
     /* Field entry is user presence. A tap grants UP+UV once per tap, matching
@@ -458,6 +592,7 @@ void f2_nfc_poll(void) {
     /* A request the core deferred on a gate is retried verbatim on later
      * ticks. The reader is held off with S(WTX) until a response exists. */
     if (s_core_pending) {
+        f2_nfc_trace("RETRY", NULL, 0u);
         dispatch_core(s_req, s_req_len, s_core_pending_ctap2);
         if (s_core_pending) return;
         s_req_len = 0;
@@ -476,34 +611,46 @@ void f2_nfc_poll(void) {
     uint16_t len = s_tcl.m_apdu_len;
     if (len > sizeof(apdu)) len = sizeof(apdu);
     memcpy(apdu, s_tcl.m_apdu_buf, len);
+    f2_nfc_trace("APDU", apdu, len);
 
     f2_apdu_t a;
     uint16_t off = 0;
     if (len == 0 || !parse_apdu(apdu, len, &a)) {
+        trace_reject(4u, 0x6Au);
         respond_sw(0x6A, 0x80);
     } else if (a.cla == 0x00 && a.ins == 0xA4) {
+        f2_nfc_trace("BRANCH", apdu, 4u);
         /* SELECT by AID (P1=04) */
         if (a.p1 != 0x04 || a.data == NULL ||
                 a.len != sizeof(s_aid) || memcmp(a.data, s_aid, sizeof(s_aid)) != 0) {
+            trace_reject(5u, 0x6Au);
             respond_sw(0x6A, 0x80);
         } else {
             stage_full(s_version_resp, sizeof(s_version_resp));
         }
     } else if (a.cla == 0x80 && a.ins == 0x10) {
+        f2_nfc_trace("BRANCH", apdu, 4u);
         handle_ctap2(&a, false);
     } else if (a.cla == 0x90 && a.ins == 0x10) {
+        f2_nfc_trace("BRANCH", apdu, 4u);
         handle_ctap2(&a, true);   /* CLA chaining bit: collect fragments */
     } else if ((a.cla == 0x80 || a.cla == 0x00) && a.ins == 0x11) {
+        f2_nfc_trace("BRANCH", apdu, 4u);
         if (a.p1 != 0x00u || a.p2 != 0x00u) {
+            trace_reject(6u, 0x6Au);
             respond_sw(0x6A, 0x80);
         } else if (s_getresp_pending) {
             off = s_resp_sent;
         } else {
+            trace_reject(7u, 0x6Du);
             respond_sw(0x6D, 0x00);
         }
     } else if (a.cla == 0x00 && (a.ins == 0x01 || a.ins == 0x02 || a.ins == 0x03)) {
+        f2_nfc_trace("BRANCH", apdu, 4u);
         dispatch_core(apdu, len, false);   /* raw U2F APDU, core appends SW */
     } else {
+        f2_nfc_trace("BRANCH", apdu, 4u);
+        trace_reject(8u, 0x6Du);
         respond_sw(0x6D, 0x00);            /* unknown INS */
     }
 

@@ -45,6 +45,7 @@
 #include "fido2/fido2_usb_hid.h"
 #include "fido2/fido2_nfc.h"
 #include "fido2/fido2_ble.h"
+#include "rfid/nfctag/tag_emulation.h"
 
 #if defined(PROJECT_CHAMELEON_ULTRA)
 
@@ -54,6 +55,12 @@
 
 static bool s_active = false;
 static bool s_nfc_inited = false;
+
+/* iOS only finishes ISO14443-4 activation (RATS/APDU) when the active slot
+ * presents a 14A-4 SAK/ATS. Save the user's HF type so we can hand it back. */
+static uint8_t s_saved_slot;
+static tag_specific_type_t s_saved_tag_hf;
+static bool s_tag_overridden;
 
 /* -------------------------------------------------------------------------
  * Lifecycle
@@ -69,6 +76,18 @@ static standalone_rc_t on_enter(const uint8_t *cfg, size_t cfg_len) {
     if (!s_nfc_inited) {
         f2_nfc_init();
         s_nfc_inited = true;
+    }
+
+    /* iOS stops at REQA unless the slot answers with an ISO14443-4 SAK/ATS.
+     * Temporarily make the active slot 14A-4; the type change reloads slot
+     * data and rebinds the NFCT handler, so arm after it, not before. */
+    if (!s_tag_overridden) {
+        s_saved_slot = tag_emulation_get_slot();
+        s_saved_tag_hf = tag_emulation_get_slot_tag_hf(s_saved_slot);
+        if (s_saved_tag_hf != TAG_TYPE_HF14A_4) {
+            tag_emulation_change_type(s_saved_slot, TAG_TYPE_HF14A_4);
+            s_tag_overridden = true;
+        }
     }
 
     f2_nfc_set_armed(true);
@@ -92,6 +111,12 @@ static standalone_rc_t on_exit(void) {
     f2_core_cancel();
 
     f2_nfc_set_armed(false);
+    /* Return the active slot to the type the user had configured. RAM-only:
+     * no FDS save, so a reboot/power cycle keeps the original config. */
+    if (s_tag_overridden) {
+        tag_emulation_change_type(s_saved_slot, s_saved_tag_hf);
+        s_tag_overridden = false;
+    }
     f2_usb_hid_set_armed(false);
     f2_ble_set_armed(false);
 

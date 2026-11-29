@@ -2,10 +2,10 @@
  * fido2_dbg.c
  *
  * Host-facing debug commands for the FIDO2 standalone authenticator.
- * Bound to DATA_CMD_FIDO2_* (7020-7025) in app_cmd.c.
+ * Bound to DATA_CMD_FIDO2_* (7020-7026) in app_cmd.c.
  *
- * Lets the host grant UP/UV, inject CTAP2/U2F requests, dump/reset credentials
- * and read live status without physically touching the device.
+ * Lets the host grant UP/UV, inject CTAP2/U2F requests, dump/reset credentials,
+ * read live status and pull the NFC trace buffer without touching the device.
  * Wire formats are little-endian (matches existing CU commands).
  */
 
@@ -19,6 +19,7 @@
 #include "dataframe.h"
 #include "fido2/fido2_core.h"
 #include "fido2/fido2_creds.h"
+#include "fido2/fido2_nfc.h"
 #include "fido2/fido2_types.h"
 
 #include <stdbool.h>
@@ -153,6 +154,23 @@ data_frame_tx_t *cmd_handler_fido2_u2f_apdu(uint16_t cmd, uint16_t status,
     if (out_len > FIDO2_DBG_RESP_MAX) out_len = FIDO2_DBG_RESP_MAX;
     /* Pending gate: no response yet; grant UP/UV with 7020 and resend. */
     return data_frame_make(cmd, STATUS_SUCCESS, out_len, s_resp);
+}
+
+/* 7026 FIDO2_NFC_TRACE
+ * Request:  empty
+ * Response: raw trace buffer bytes (up to F2_NFC_TRACE_CAP)
+ */
+data_frame_tx_t *cmd_handler_fido2_nfc_trace(uint16_t cmd, uint16_t status,
+        uint16_t length, uint8_t *data) {
+    (void)status;
+    (void)length;
+    (void)data;
+    if (!f2_dbg_armed()) return f2_dbg_not_armed(cmd);
+    /* Word-aligned: the tracer writes u32-sized records into this buffer. */
+    static uint32_t s_trace_buf[(F2_NFC_TRACE_CAP + sizeof(uint32_t) - 1) / sizeof(uint32_t)];
+    size_t n = f2_nfc_trace_dump((uint8_t *)s_trace_buf, sizeof(s_trace_buf));
+    if (n > sizeof(s_trace_buf)) n = sizeof(s_trace_buf);
+    return data_frame_make(cmd, STATUS_SUCCESS, (uint16_t)n, (uint8_t *)s_trace_buf);
 }
 
 #endif /* CONFIG_STANDALONE_FIDO2 */

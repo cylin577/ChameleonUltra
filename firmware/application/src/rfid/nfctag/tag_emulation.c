@@ -611,6 +611,13 @@ uint8_t tag_emulation_get_slot(void) {
 }
 
 /**
+ * Get the HF tag type configured for the specified card slot
+ */
+tag_specific_type_t tag_emulation_get_slot_tag_hf(uint8_t slot) {
+    return slotConfig.slots[slot].tag_hf;
+}
+
+/**
  * Set the currently activated card slot index
  */
 void tag_emulation_set_slot(uint8_t index) {
