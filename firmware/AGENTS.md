@@ -6,13 +6,13 @@ C firmware built with Nordic nRF5 SDK + ARM GCC. Device types: `ultra` (default)
 
 ```
 cd firmware
-CURRENT_DEVICE_TYPE=ultra ./build.sh     # or lite
+PATH=/tmp/opencode/bin:$PATH MAKEFLAGS=-j5 CURRENT_DEVICE_TYPE=ultra ./build.sh   # or lite
 ```
 
 - `CURRENT_DEVICE_TYPE` selects ultra/lite (default ultra). Unknown value aborts.
 - Standalone modes are compile-time flags (`STANDALONE_*`), all default 0. Persist via `firmware/standalone_modes.mk` (gitignored; copy from `standalone_modes.mk.sample`) or one-shot env prefix, e.g. `STANDALONE_AUTOCLONE=1 ./build.sh`. CI builds a recovery variant (none) and a standalone variant (all modes).
 - `build.sh` runs `make` in `bootloader/` and `application/`, then packages DFU zips/UF2 in `objects/`. It requires `nrfutil` **with the nrf5sdk-tools plugin**, `mergehex` (shim using `intelhex`), `arm-none-eabi-gcc`, and `zip`.
-- **arm64 local builds cannot produce DFU packages** (`nrf5sdk-tools` unavailable on arm64). Compile-only via `make -C application` / `make -C bootloader`; get DFU/UF2 artifacts from GitHub CI (`build-dfu.yaml`).
+- Native arm64 builds work fully, including signed DFU zips + UF2 — no Docker/qemu. `/tmp/opencode/bin` patches around the arm64 `nrf5sdk-tools` gap (patched `nrfutil` 6.1.7 + intelhex `mergehex`); `build.sh:31` wipes `objects/`, so `MAKEFLAGS=-j5` keeps bare `make -j` safe. Native GCC 13.2.1 fits the bootloader (44,004/44,480 B). See the root `AGENTS.md` for the full recipe and caveats (artifacts differ from CI's GCC 15 x86 build; `lite`/standalone/FIDO2 CI variants untested; `/tmp/opencode` ephemeral).
 
 ## Flash
 
